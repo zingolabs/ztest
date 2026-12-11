@@ -41,6 +41,14 @@ pub const IRONWOOD_TESTNET: ChainSnapshot = ChainSnapshot {
     artifact: artifact!("snapshots/testnet/zebra-6.2.3-ironwood.toml"),
 };
 
+/// NU8 activation (4,726,000) + 6,000 blocks (zebra 8.0.0-rc.1 state v30)
+pub const NU8_TESTNET: ChainSnapshot = ChainSnapshot {
+    tip_height: 4_732_000,
+    network: Network::Testnet,
+    backend: Backend::Zebra,
+    artifact: artifact!("snapshots/testnet/zebra-8.0.0-rc.1-nu8.toml"),
+};
+
 // ─────────────────────────────── mainnet ───────────────────────────────
 
 /// Sapling activation (419,200) + 6,000 blocks
@@ -89,6 +97,7 @@ pub const ALL: &[&ChainSnapshot] = &[
     &BLOSSOM_TESTNET,
     &ORCHARD_TESTNET,
     &IRONWOOD_TESTNET,
+    &NU8_TESTNET,
     &SAPLING_MAINNET,
     &BLOSSOM_MAINNET,
     &ORCHARD_MAINNET,
