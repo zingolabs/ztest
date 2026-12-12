@@ -600,6 +600,7 @@ const PULLER_ATTEMPTS: u32 = 3;
 /// - SHA256SUMS first, gated on `sha256(SHA256SUMS) == $SEED_OID` (binds every file to the oid)
 /// - File list = SHA256SUMS relpaths → HEAD+GET per file, no listing (Worker serves none)
 /// - `--size-only` resume skip (rclone lands via `.partial` + rename → right size = whole file)
+/// - `--buffer-size 0`: no read-ahead (link faster than a thin LV → 8 × 16 MiB + writeback = OOM)
 /// - `sha256sum -c` last (`relpath: OK` lines = parent's verify heartbeat, [`progress`])
 /// - Failed verify re-emits the non-OK lines last (log tail = the diagnostic)
 /// - Stats as JSON log lines on stderr (exact byte counts for [`progress`])
@@ -617,7 +618,8 @@ fn puller_cmd() -> String {
         format!("cut -c67- /tmp/{SUMS} > /tmp/files"),
         format!(
             "rclone copy --http-url \"$SEED_URL\" :http: /seed --files-from-raw /tmp/files \
-             --no-traverse --size-only --transfers 8 --retries 10 {RETRY} --use-json-log \
+             --no-traverse --size-only --transfers 8 --buffer-size 0 --retries 10 {RETRY} \
+             --use-json-log \
              --stats {STATS_SECS}s --stats-log-level NOTICE --stats-one-line || exit 1"
         ),
         "cd /seed || exit 1".to_string(),
@@ -658,6 +660,8 @@ fn puller_job(name: &str, pvc_name: &str, seed: &SeedEntry) -> Job {
     // single QoS lowering — this pod moves seed bytes and must never be
     // BestEffort.
     let (cpu, mem) = crate::qos::build::UPLOADER.guaranteed_cpu_mem("seed puller pod");
+    // Go sizes its heap from the host, not the cgroup (page cache needs the rest of the limit)
+    let go_heap = crate::qos::build::UPLOADER.mem_bytes / 5 * 4;
     let body = json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -685,6 +689,7 @@ fn puller_job(name: &str, pvc_name: &str, seed: &SeedEntry) -> Job {
                         "env": [
                             { "name": "SEED_URL", "value": seed.tree_url() },
                             { "name": "SEED_OID", "value": seed.oid },
+                            { "name": "GOMEMLIMIT", "value": go_heap.to_string() },
                         ],
                         "volumeMounts": [{ "name": "seed", "mountPath": "/seed" }],
                         "resources": {
@@ -901,6 +906,10 @@ mod tests {
         let env = pod.containers[0].env.clone().expect("env");
         let url = env.iter().find(|e| e.name == "SEED_URL").and_then(|e| e.value.clone());
         assert_eq!(url.as_deref(), Some(format!("https://e/snap/{}/", "a".repeat(64)).as_str()));
+        let heap = env.iter().find(|e| e.name == "GOMEMLIMIT").and_then(|e| e.value.clone());
+        let limit = pod.containers[0].resources.clone().and_then(|r| r.limits).expect("limits");
+        let limit: u64 = limit["memory"].0.parse().expect("memory limit in bytes");
+        assert_eq!(heap, Some((limit / 5 * 4).to_string()), "rclone's heap = 80% of {limit} B");
     }
 
     /// Real rclone against a local `rclone serve http` of a fixture tree: every property the
