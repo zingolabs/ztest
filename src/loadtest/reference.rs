@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::json;
 
 use crate::RpcError;
@@ -69,6 +70,28 @@ struct Tx {
     /// Sapling's (`None` = no Sapling bundle)
     #[serde(rename = "valueBalanceZat")]
     sapling_balance: Option<i64>,
+    /// v7 only (ZIP 248)
+    #[serde(rename = "valuePoolDeltas")]
+    deltas: Option<Vec<ValuePoolDelta>>,
+    /// v7 coinbase only: its coinbase bundle (such a tx has no `vin` entry)
+    coinbase: Option<IgnoredAny>,
+}
+
+impl Tx {
+    fn is_coinbase(&self) -> bool {
+        self.coinbase.is_some() || self.vin.iter().any(|i| matches!(i, Input::Coinbase { .. }))
+    }
+}
+
+/// ZIP 248 bundle type of the fee entry in `valuePoolDeltas`
+const FEE_BUNDLE: u64 = 5;
+
+#[derive(Debug, Deserialize)]
+struct ValuePoolDelta {
+    #[serde(rename = "bundleType")]
+    bundle_type: u64,
+    #[serde(rename = "valueZat")]
+    value: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,14 +309,24 @@ impl Zebra {
     }
 
     /// Wire fee: `0` for coinbase and ≥ 2^32 zatoshis (the proto's "not provided")
-    ///
-    /// - Σ transparent in − Σ transparent out + Sapling/Orchard/Ironwood balances + Σ
-    ///   joinsplit (new − old)
     async fn fee(&self, tx: &Tx) -> Result<u32, ReferenceError> {
+        let fee = match stated_fee(tx) {
+            Some(fee) => fee,
+            None => self.value_left(tx).await?,
+        };
+        if fee < 0 {
+            return Err(shape("getblock", format!("tx {} has a negative fee {fee}", tx.txid)));
+        }
+        Ok(u32::try_from(fee).unwrap_or(0))
+    }
+
+    /// Σ transparent in − Σ transparent out + Sapling/Orchard/Ironwood balances + Σ joinsplit
+    /// (new − old)
+    async fn value_left(&self, tx: &Tx) -> Result<i64, ReferenceError> {
         let mut inputs = 0i64;
         for input in &tx.vin {
             match input {
-                Input::Coinbase { .. } => return Ok(0),
+                Input::Coinbase { .. } => {}
                 Input::Spend { txid, vout } => inputs += self.prevout(txid, *vout).await?,
             }
         }
@@ -302,12 +335,7 @@ impl Zebra {
             + tx.orchard.as_ref().map_or(0, |a| a.balance)
             + tx.ironwood.as_ref().map_or(0, |a| a.balance)
             + tx.joinsplits.iter().map(|js| js.vpub_new - js.vpub_old).sum::<i64>();
-        let fee = inputs - outputs + shielded;
-        if fee < 0 {
-            return Err(shape("getblock", format!("tx {} has a negative fee {fee}", tx.txid)));
-        }
-        u32::try_from(fee)
-            .map_err(|_| shape("getblock", format!("tx {} fee {fee} overflows u32", tx.txid)))
+        Ok(inputs - outputs + shielded)
     }
 
     async fn prevout(&self, txid: &str, vout: u32) -> Result<i64, ReferenceError> {
@@ -439,6 +467,19 @@ pub fn shielded(mut block: CompactBlock) -> CompactBlock {
             && tx.ironwood_actions.is_empty())
     });
     block
+}
+
+/// Fee `tx` states by itself, `None` = only its prevouts' values tell
+///
+/// - coinbase: 0 (pays none)
+/// - v7: −`valuePoolDeltas[fee]`, no entry = 0 (ZIP 248; the pool balances alone miss its
+///   post-quantum inputs/outputs + ZIP 233 amount)
+fn stated_fee(tx: &Tx) -> Option<i64> {
+    if tx.is_coinbase() {
+        return Some(0);
+    }
+    let deltas = tx.deltas.as_ref()?;
+    Some(-deltas.iter().find(|d| d.bundle_type == FEE_BUNDLE).map_or(0, |d| d.value))
 }
 
 fn compact_tx(index: u64, tx: &Tx, fee: u32) -> Result<CompactTx, ReferenceError> {
@@ -611,5 +652,72 @@ mod tests {
 
         let stripped = CompactTx { vin: Vec::new(), ..mixed };
         assert_eq!(shielded(block).vtx, vec![stripped]);
+    }
+
+    /// zebra's `getblock` verbosity-2 tx JSON → the fee it states without a prevout lookup
+    ///
+    /// - v7 coinbase = no `vin` entry, a `coinbase` object, its fee delta = fees collected
+    #[test]
+    fn a_coinbase_pays_no_fee_and_a_v7_transaction_states_its_own() {
+        let cases = [
+            (
+                "pre-v7 coinbase (a `coinbase` input)",
+                json!({
+                    "txid": "aa", "vShieldedSpend": [], "vShieldedOutput": [], "vjoinsplit": [],
+                    "vin": [{ "coinbase": "03a0b1c2", "sequence": 4294967295u32 }],
+                    "vout": [{ "valueZat": 625_000_000, "scriptPubKey": { "hex": "76" } }],
+                }),
+                Some(0),
+            ),
+            (
+                "v7 coinbase paying into Ironwood (no input at all)",
+                json!({
+                    "txid": "bb", "vShieldedSpend": [], "vShieldedOutput": [], "vjoinsplit": [],
+                    "vin": [], "vout": [],
+                    "ironwood": { "actions": [], "valueBalanceZat": -28_027_106 },
+                    "valuePoolDeltas": [
+                        { "bundleType": 1, "bundleVariant": 0, "valueZat": 23_063_506 },
+                        { "bundleType": 4, "bundleVariant": 0, "valueZat": -28_027_106 },
+                        { "bundleType": 5, "bundleVariant": 0, "valueZat": 4_963_600 },
+                    ],
+                    "coinbase": { "blockHeight": 4_732_599, "coinbaseData": "f09f" },
+                }),
+                Some(0),
+            ),
+            (
+                "v7 spend: the negated fee delta",
+                json!({
+                    "txid": "cc", "vShieldedSpend": [], "vShieldedOutput": [], "vjoinsplit": [],
+                    "vin": [{ "txid": "aa", "vout": 0 }], "vout": [],
+                    "valuePoolDeltas": [
+                        { "bundleType": 0, "bundleVariant": 0, "valueZat": 15_000 },
+                        { "bundleType": 5, "bundleVariant": 0, "valueZat": -15_000 },
+                    ],
+                }),
+                Some(15_000),
+            ),
+            (
+                "v7 spend with no fee entry",
+                json!({
+                    "txid": "dd", "vShieldedSpend": [], "vShieldedOutput": [], "vjoinsplit": [],
+                    "vin": [{ "txid": "aa", "vout": 0 }], "vout": [],
+                    "valuePoolDeltas": [],
+                }),
+                Some(0),
+            ),
+            (
+                "pre-v7 spend: only its prevouts' values tell",
+                json!({
+                    "txid": "ee", "vShieldedSpend": [], "vShieldedOutput": [], "vjoinsplit": [],
+                    "vin": [{ "txid": "aa", "vout": 0 }],
+                    "vout": [{ "valueZat": 1_000, "scriptPubKey": { "hex": "76" } }],
+                }),
+                None,
+            ),
+        ];
+        for (case, tx, fee) in cases {
+            let tx: Tx = serde_json::from_value(tx).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(stated_fee(&tx), fee, "{case}");
+        }
     }
 }
